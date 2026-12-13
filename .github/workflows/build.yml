@@ -1,4 +1,4 @@
-name: Build NoComments dylib
+name: Build TikTok Clean v0.3
 on:
   workflow_dispatch:
   push:
@@ -10,13 +10,13 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - name: Compile NoComments
+      - name: Compile TikTok Clean
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build
           cat > NoComments.c <<'NOCOMMENTS_SOURCE'
-          /* NoComments 0.1: experimental local UI-only patch, no network or data collection. */
+          /* NoComments 0.2: local UI patch and marked-ad filtering; no network or data collection. */
           #include <stdbool.h>
           #include <stddef.h>
           #if __has_include(<dispatch/dispatch.h>)
@@ -86,8 +86,64 @@ jobs:
               if(!class_addMethod(cls,sel,replacement,types)) class_replaceMethod(cls,sel,replacement,types);
               return previous;
           }
+          /* v0.2: filter explicitly flagged advertising models. Runtime signatures
+           * are checked so unknown or changed TikTok methods are left alone. */
+          extern unsigned int method_getNumberOfArguments(Method);
+          extern void method_getReturnType(Method, char *, size_t);
+          extern void method_getArgumentType(Method, unsigned int, char *, size_t);
+          static const char *unqual(const char *type) {
+              while (*type && (*type=='r'||*type=='n'||*type=='N'||*type=='o'||
+                               *type=='O'||*type=='R'||*type=='V')) ++type;
+              return type;
+          }
+          static bool returnsType(Method m, char type) {
+              char enc[64]={0};
+              method_getReturnType(m,enc,sizeof(enc));
+              return *unqual(enc)==type;
+          }
+          static bool argType(Method m,unsigned int index,char type) {
+              char enc[64]={0};
+              method_getArgumentType(m,index,enc,sizeof(enc));
+              return *unqual(enc)==type;
+          }
+          static bool flaggedAd(Obj model) {
+              if (!model) return false;
+              extern Cls object_getClass(Obj);
+              Cls cls=object_getClass(model);
+              const char *const flags[]={"isAds","isAd","isAdItem","isAdsOrPseudoAds","isPromoted"};
+              for (unsigned i=0;i<sizeof(flags)/sizeof(flags[0]);++i) {
+                  Sel sel=s(flags[i]);
+                  Method m=class_getInstanceMethod(cls,sel);
+                  if (!m || method_getNumberOfArguments(m)!=2) continue;
+                  if (returnsType(m,'B')) {
+                      if (((bool (*)(Obj,Sel))objc_msgSend)(model,sel)) return true;
+                  } else if (returnsType(m,'c')) {
+                      if (((signed char (*)(Obj,Sel))objc_msgSend)(model,sel)) return true;
+                  }
+              }
+              return false;
+          }
+          static Obj (*oldAdInit)(Obj,Sel,Obj,Obj *);
+          static Obj adInit(Obj self,Sel cmd,Obj dictionary,Obj *error) {
+              Obj result=oldAdInit(self,cmd,dictionary,error);
+              if (!flaggedAd(result)) return result;
+              /* The original initializer returns an owned (+1) object. */
+              ((void (*)(Obj,Sel))objc_msgSend)(result,s("release"));
+              return NULL;
+          }
+          static void installAds(void) {
+              Cls cls=objc_getClass("AWEAwemeModel");
+              if (!cls) return;
+              Method m=class_getInstanceMethod(cls,s("initWithDictionary:error:"));
+              if (!m || method_getNumberOfArguments(m)!=4 || !returnsType(m,'@') ||
+                  !argType(m,2,'@') || !argType(m,3,'^')) return;
+              /* Set original before publishing the replacement. */
+              oldAdInit=(Obj(*)(Obj,Sel,Obj,Obj *))method_getImplementation(m);
+              if (oldAdInit) hook(cls,"initWithDictionary:error:",(Imp)adInit);
+          }
           static void install(void *context) {
               (void)context;
+              installAds();
               Cls button=objc_getClass("AWEPlayInteractionCommentElement");
               panelClass=objc_getClass("TTKCommentPanelViewController");
               if(!button && !panelClass) return; /* No modifications to unrelated apps. */
@@ -104,12 +160,232 @@ jobs:
               dispatch_async_f(dispatch_get_main_queue(), NULL, install);
           }
           NOCOMMENTS_SOURCE
+          cat > Clean.m <<'CLEAN_SOURCE'
+          /* TikTok Clean 0.3 — local-only supplementary hooks. No network or telemetry.
+           * Runtime identifiers referenced from Infinitok-public (GPL-3.0),
+           * https://github.com/SideloadLabs/Infinitok-public ; implementation written for this project.
+           * Shop and account-card identifiers are heuristic, not verified on TikTok 48.1.0.
+           */
+          #import <UIKit/UIKit.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+          #import <dispatch/dispatch.h>
+          #include <string.h>
+          #include <math.h>
+
+          static BOOL sig(Class c, SEL s, unsigned n, char ret, const char *args) {
+              Method m = c ? class_getInstanceMethod(c,s) : NULL;
+              if (!m || method_getNumberOfArguments(m)!=n+2) return NO;
+              char b[128]; method_getReturnType(m,b,sizeof b);
+              if (b[0]!=ret && !(ret=='B' && b[0]=='c')) return NO;
+              for (unsigned i=0;i<n;i++) {
+                  method_getArgumentType(m,i+2,b,sizeof b);
+                  if (b[0]!=args[i] && !(args[i]=='B' && b[0]=='c')) return NO;
+              }
+              return YES;
+          }
+          static void replace(Class c,SEL s,IMP imp) {
+              Method m=class_getInstanceMethod(c,s);
+              if (!class_addMethod(c,s,imp,method_getTypeEncoding(m)))
+                  class_replaceMethod(c,s,imp,method_getTypeEncoding(m));
+          }
+          static void afterVoid(Class c, SEL s, void (^after)(id)) {
+              if (!sig(c,s,0,'v',"")) return;
+              IMP orig=class_getMethodImplementation(c,s);
+              replace(c,s,imp_implementationWithBlock(^(id obj){
+                  ((void(*)(id,SEL))orig)(obj,s); after(obj);
+              }));
+          }
+          static id objGet(id obj, NSString *name) {
+              if (!obj) return nil;
+              SEL s=NSSelectorFromString(name);
+              if (!sig(object_getClass(obj),s,0,'@',"")) return nil;
+              return ((id(*)(id,SEL))objc_msgSend)(obj,s);
+          }
+          static BOOL boolGet(id obj, NSString *name) {
+              if (!obj) return NO;
+              SEL s=NSSelectorFromString(name);
+              if (!sig(object_getClass(obj),s,0,'B',"")) return NO;
+              return ((BOOL(*)(id,SEL))objc_msgSend)(obj,s);
+          }
+          static BOOL containsAny(NSString *s, NSArray<NSString *> *keys) {
+              for (NSString *k in keys) if ([s containsString:k]) return YES;
+              return NO;
+          }
+          static void hide(UIView *v) {
+              if (![v isKindOfClass:UIView.class]) return;
+              v.hidden=YES; v.userInteractionEnabled=NO; v.accessibilityElementsHidden=YES;
+          }
+          static void pin(NSString *name) {
+              Class c=NSClassFromString(name);
+              if (!c || ![c isSubclassOfClass:UIView.class]) return;
+              SEL s=@selector(setHidden:);
+              if (sig(c,s,1,'v',"B")) {
+                  IMP orig=class_getMethodImplementation(c,s);
+                  replace(c,s,imp_implementationWithBlock(^(id v,BOOL value){
+                      (void)value; ((void(*)(id,SEL,BOOL))orig)(v,s,YES);
+                  }));
+              }
+              afterVoid(c,@selector(layoutSubviews),^(id v){hide(v);});
+              afterVoid(c,@selector(didMoveToWindow),^(id v){hide(v);});
+          }
+          static void nilGetter(Class c, NSString *name, BOOL hasArg) {
+              SEL s=NSSelectorFromString(name);
+              if (!sig(c,s,hasArg?1:0,'@',hasArg?"@":"")) return;
+              IMP imp=hasArg ? imp_implementationWithBlock(^id(id obj,id arg){(void)obj;(void)arg;return nil;}) :
+                                imp_implementationWithBlock(^id(id obj){(void)obj;return nil;});
+              replace(c,s,imp);
+          }
+          static void installLiveAndAds(void) {
+              Class c=NSClassFromString(@"AWEAwemeModel");
+              SEL s=NSSelectorFromString(@"live_callInitWithDictyCategoryMethod:");
+              if (sig(c,s,1,'v',"@")) replace(c,s,imp_implementationWithBlock(^(id obj,id arg){(void)obj;(void)arg;}));
+              Class meta=c?object_getClass(c):Nil;
+              for (NSString *name in @[@"liveStreamURLJSONTransformer",@"relatedLiveJSONTransformer",@"aweLiveRoom_subModelPropertyKey"]) nilGetter(meta,name,NO);
+              nilGetter(meta,@"rawModelFromLiveRoomModel:",YES);
+              for (NSString *name in @[@"AWEAwemeDetailAdController",@"AWEDetailAdController",@"AWEFeedAdController",@"AWEProfileAdController",@"TTKAdDetailController"]) nilGetter(NSClassFromString(name),@"adModel",NO);
+          }
+          static NSString *className(id obj) { return NSStringFromClass([obj class]).lowercaseString; }
+          static BOOL shopElement(UIView *v) {
+              NSString *n=className(v);
+              // Only TikTok-specific commerce views, never generic labels or video containers.
+              if (!containsAny(n,@[@"awe",@"ttk",@"tiktok",@"ecommerce",@"tux",@"_ttc"])) return NO;
+              return containsAny(n,@[@"shopentrance",@"shoptab",@"shopbutton",@"shoppingbag",@"productanchor",@"productcard",@"productentrance",@"ecommerceanchor",@"ecommercecard",@"ecproductcard",@"ecomanchor",@"shopanchor",@"shopcard"]);
+          }
+          static BOOL accountElement(UIView *v) {
+              NSString *n=className(v);
+              return containsAny(n,@[@"awe",@"ttk",@"tiktok",@"_ttc"]) &&
+                  containsAny(n,@[@"suggestuser",@"suggesteduser",@"usersuggest",@"recommenduser",@"userrecommend",@"accountsuggest",@"suggestedaccount",@"accountrecommend",@"recommendaccount",@"peopleyoumayknow",@"recommendeduser",@"recommendedaccount"]);
+          }
+          static BOOL shopTab(UIView *v) {
+              if (shopElement(v)) return YES;
+              NSArray *values=@[v.accessibilityIdentifier?:@"",v.accessibilityLabel?:@""];
+              for (NSString *raw in values) {
+                  NSString *s=[[raw lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                  if ([@[@"shop",@"tiktok shop",@"магазин",@"tienda",@"boutique",@"loja",@"购物"] containsObject:s] || containsAny(s,@[@"shop_tab",@"tab_shop",@"shoptab",@"shop_tabbar"])) return YES;
+              }
+              return NO;
+          }
+          static void inspectTab(UIView *v, unsigned depth) {
+              if (!depth) return;
+              if (shopTab(v)) {hide(v);return;}
+              for (UIView *child in v.subviews) inspectTab(child,depth-1);
+          }
+          static void inspectView(UIView *v) {
+              if (shopElement(v)||accountElement(v)) hide(v);
+          }
+          static BOOL flaggedShop(id model) {
+              for (NSString *key in @[@"isShopVideo",@"isShoppingVideo",@"isProductVideo",@"isECommerceVideo",@"isECVideo"]) if (boolGet(model,key)) return YES;
+              return NO;
+          }
+          static void installViewFilters(void) {
+              pin(@"AWETabBarPlusButton"); pin(@"AWELiveFeedEntranceView");
+              afterVoid(NSClassFromString(@"TTKTabBar"),@selector(layoutSubviews),^(UIView *bar){
+                  for (UIView *v in bar.subviews) inspectTab(v,4);
+              });
+              // Catch named product/account components when attached. Existing hidden state
+              // is never changed for an unmatched view. No positional tab assumptions.
+              afterVoid(UIView.class,@selector(didMoveToWindow),^(UIView *v){inspectView(v);});
+              afterVoid(UICollectionViewCell.class,@selector(didMoveToSuperview),^(UIView *v){inspectView(v);});
+              // Explicitly marked shop videos can be skipped in the normal feed.
+              Class player=NSClassFromString(@"AWEPlayVideoPlayerController");
+              SEL event=NSSelectorFromString(@"containerDidFullyDisplayWithReason:");
+              Method m=player?class_getInstanceMethod(player,event):NULL;
+              if (m && (sig(player,event,1,'v',"q")||sig(player,event,1,'v',"Q"))) {
+                  IMP orig=class_getMethodImplementation(player,event);
+                  replace(player,event,imp_implementationWithBlock(^(id obj,NSInteger reason){
+                      ((void(*)(id,SEL,NSInteger))orig)(obj,event,reason);
+                      id container=objGet(obj,@"container");
+                      id feed=objGet(container,@"parentViewController");
+                      Class feedClass=NSClassFromString(@"AWENewFeedTableViewController");
+                      if (!feedClass||![feed isKindOfClass:feedClass]) return;
+                      id model=objGet(feed,@"currentAweme");
+                      SEL next=NSSelectorFromString(@"scrollToNextVideo");
+                      static char skipKey;
+                      if (!flaggedShop(model)) {objc_setAssociatedObject(feed,&skipKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return;}
+                      if (!sig(object_getClass(feed),next,0,'v',"")) return;
+                      if ([objc_getAssociatedObject(feed,&skipKey) isEqual:model]) return;
+                      objc_setAssociatedObject(feed,&skipKey,model,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                      dispatch_async(dispatch_get_main_queue(),^{
+                          if (objGet(feed,@"currentAweme")==model) ((void(*)(id,SEL))objc_msgSend)(feed,next);
+                      });
+                  }));
+              }
+          }
+          static NSTimeInterval timestamp(id model) {
+              id value=objGet(model,@"createTime");
+              if (![value isKindOfClass:NSNumber.class] && ![value isKindOfClass:NSString.class]) return 0;
+              double t=[value doubleValue];
+              if (t>1e12) t/=1000;
+              if (!isfinite(t)||t<1104537600||t>NSDate.date.timeIntervalSince1970+86400) return 0;
+              return t;
+          }
+          static NSString *dateText(id model,BOOL withTime) {
+              NSTimeInterval t=timestamp(model);
+              if (!t) return nil;
+              NSDateFormatter *f=[NSDateFormatter new];
+              f.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+              f.timeZone=NSTimeZone.localTimeZone;
+              f.dateFormat=withTime?@"dd.MM.yyyy HH:mm":@"dd.MM.yyyy";
+              return [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:t]];
+          }
+          static char labelKey;
+          static void putDate(UIView *host,id model,BOOL grid) {
+              NSString *date=dateText(model,!grid);
+              UILabel *label=objc_getAssociatedObject(host,&labelKey);
+              if (!date) {label.hidden=YES;return;}
+              if (!label) {
+                  label=[UILabel new]; label.userInteractionEnabled=NO;
+                  label.textColor=UIColor.whiteColor; label.backgroundColor=[UIColor colorWithWhite:0 alpha:0.65];
+                  label.font=[UIFont monospacedDigitSystemFontOfSize:grid?10:12 weight:UIFontWeightMedium];
+                  label.textAlignment=NSTextAlignmentCenter; label.adjustsFontSizeToFitWidth=YES;
+                  label.minimumScaleFactor=0.65; label.accessibilityLabel=@"Publication date";
+                  objc_setAssociatedObject(host,&labelKey,label,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+              }
+              label.text=date; label.hidden=NO;
+              if (label.superview!=host) [host addSubview:label];
+              CGFloat width=MIN(CGRectGetWidth(host.bounds)-8,grid?94:153);
+              CGFloat y=grid?4:MAX(4,host.safeAreaInsets.top+48);
+              if(width<35||CGRectGetHeight(host.bounds)<y+20){label.hidden=YES;return;}
+              label.frame=CGRectMake(grid?4:12,y,width,19);
+              [host bringSubviewToFront:label];
+          }
+          static void installDate(void) {
+              Class cell=NSClassFromString(@"AWEUserWorkCollectionViewCell");
+              SEL config=NSSelectorFromString(@"configWithModel:isMine:");
+              if (sig(cell,config,2,'v',"@B")) {
+                  IMP orig=class_getMethodImplementation(cell,config);
+                  replace(cell,config,imp_implementationWithBlock(^(UICollectionViewCell *v,id model,BOOL mine){
+                      ((void(*)(id,SEL,id,BOOL))orig)(v,config,model,mine);
+                      putDate(v.contentView,objGet(v,@"model")?:model,YES);
+                  }));
+                  afterVoid(cell,@selector(layoutSubviews),^(UICollectionViewCell *v){putDate(v.contentView,objGet(v,@"model"),YES);});
+                  afterVoid(cell,@selector(prepareForReuse),^(UICollectionViewCell *v){UILabel *l=objc_getAssociatedObject(v.contentView,&labelKey);l.hidden=YES;});
+              }
+              Class feedCell=NSClassFromString(@"AWEFeedCellViewController");
+              afterVoid(feedCell,@selector(viewDidLayoutSubviews),^(UIViewController *vc){putDate(vc.view,objGet(vc,@"model"),NO);});
+              // Also refresh from the visible author component when TikTok reuses a cell.
+              afterVoid(NSClassFromString(@"AWEPlayInteractionAuthorUserNameButton"),@selector(layoutSubviews),^(UIView *v){
+                  id vc=objGet(v,@"yy_viewController");
+                  if ([vc isKindOfClass:UIViewController.class]) putDate([vc view],objGet(vc,@"model"),NO);
+              });
+          }
+          __attribute__((constructor)) static void cleanStart(void) {
+              dispatch_async(dispatch_get_main_queue(),^{
+                  if (!NSClassFromString(@"AWEAwemeModel")) return;
+                  installLiveAndAds(); installViewFilters(); installDate();
+              });
+          }
+          CLEAN_SOURCE
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -dynamiclib NoComments.c -lobjc -framework UIKit -Wl,-install_name,@rpath/NoComments.dylib -o build/NoComments.dylib
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -c NoComments.c -o build/NoComments.o
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -fobjc-arc -fblocks -c Clean.m -o build/Clean.o
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -dynamiclib build/NoComments.o build/Clean.o -lobjc -framework Foundation -framework UIKit -Wl,-install_name,@rpath/NoComments.dylib -o build/NoComments.dylib
           xcrun vtool -show-build build/NoComments.dylib
           file build/NoComments.dylib
       - uses: actions/upload-artifact@v4
         with:
-          name: NoComments-dylib
+          name: TikTok-Clean-v0.3-dylib
           path: build/NoComments.dylib
           if-no-files-found: error
+
