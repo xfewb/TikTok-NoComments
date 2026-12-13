@@ -1,0 +1,115 @@
+name: Build NoComments dylib
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Compile NoComments
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          cat > NoComments.c <<'NOCOMMENTS_SOURCE'
+          /* NoComments 0.1: experimental local UI-only patch, no network or data collection. */
+          #include <stdbool.h>
+          #include <stddef.h>
+          #if __has_include(<dispatch/dispatch.h>)
+          #include <dispatch/dispatch.h>
+          #else
+          /* Declarations for an offline syntax check only. */
+          extern struct dispatch_queue_s _dispatch_main_q;
+          #define dispatch_get_main_queue() (&_dispatch_main_q)
+          extern void dispatch_async_f(struct dispatch_queue_s *, void *, void (*)(void *));
+          #endif
+          typedef struct objc_object *Obj;
+          typedef struct objc_class *Cls;
+          typedef struct objc_selector *Sel;
+          typedef struct objc_method *Method;
+          typedef void (*Imp)(void);
+          typedef bool BOOL;
+          extern Cls objc_getClass(const char *);
+          extern Sel sel_registerName(const char *);
+          extern const char *sel_getName(Sel);
+          extern Method class_getInstanceMethod(Cls, Sel);
+          extern Imp method_getImplementation(Method);
+          extern const char *method_getTypeEncoding(Method);
+          extern BOOL class_addMethod(Cls, Sel, Imp, const char *);
+          extern Imp class_replaceMethod(Cls, Sel, Imp, const char *);
+          extern void objc_msgSend(void);
+          extern int strcmp(const char *, const char *);
+          static Sel s(const char *name) { return sel_registerName(name); }
+          static Obj get(Obj obj, const char *name) { return ((Obj (*)(Obj, Sel))objc_msgSend)(obj,s(name)); }
+          static void flag(Obj obj, const char *name, BOOL value) { ((void (*)(Obj, Sel, BOOL))objc_msgSend)(obj,s(name),value); }
+          static BOOL isclass(Obj obj, Cls cls) { return obj && cls && ((BOOL (*)(Obj,Sel,Cls))objc_msgSend)(obj,s("isKindOfClass:"),cls); }
+          static Cls panelClass;
+          static void conceal(Obj view) {
+              if (!view) return;
+              flag(view,"setHidden:",1);
+              flag(view,"setUserInteractionEnabled:",0);
+              flag(view,"setAccessibilityElementsHidden:",1);
+          }
+          static void (*oldLayout)(Obj,Sel);
+          static void (*oldMove)(Obj,Sel);
+          static void (*oldHidden)(Obj,Sel,BOOL);
+          static void (*oldPanelLoad)(Obj,Sel);
+          static void (*oldPanelAppear)(Obj,Sel,BOOL);
+          static void (*oldPresent)(Obj,Sel,Obj,BOOL,Obj);
+          static BOOL (*oldAction)(Obj,Sel,Sel,Obj,Obj,Obj);
+          static void layout(Obj self,Sel cmd) { oldLayout(self,cmd); conceal(self); }
+          static void move(Obj self,Sel cmd) { oldMove(self,cmd); conceal(self); }
+          static void hidden(Obj self,Sel cmd,BOOL value) { (void)value; oldHidden(self,cmd,1); }
+          static void panelLoad(Obj self,Sel cmd) { oldPanelLoad(self,cmd); conceal(get(self,"view")); }
+          static void panelAppear(Obj self,Sel cmd,BOOL animated) { oldPanelAppear(self,cmd,animated); conceal(get(self,"view")); }
+          static void present(Obj self,Sel cmd,Obj controller,BOOL animated,Obj completion) {
+              if (isclass(controller,panelClass)) return;
+              oldPresent(self,cmd,controller,animated,completion);
+          }
+          static BOOL action(Obj self,Sel cmd,Sel actionSel,Obj target,Obj sender,Obj event) {
+              const char *name=actionSel?sel_getName(actionSel):NULL;
+              /* Only unambiguously comment-specific names. Generic Send stays untouched. */
+              const char *const blocked[]={"sendCommentButtonTapped:","postCommentButtonTapped:","onCommentSendClicked:","sendCommentButtonClicked:"};
+              if(name) for (unsigned i=0;i<sizeof(blocked)/sizeof(blocked[0]);i++) if(!strcmp(name,blocked[i])) return 0;
+              return oldAction(self,cmd,actionSel,target,sender,event);
+          }
+          static Imp hook(Cls cls,const char *name,Imp replacement) {
+              if(!cls) return NULL;
+              Sel sel=s(name); Method m=class_getInstanceMethod(cls,sel);
+              if(!m) return NULL;
+              Imp previous=method_getImplementation(m);
+              const char *types=method_getTypeEncoding(m);
+              if(!class_addMethod(cls,sel,replacement,types)) class_replaceMethod(cls,sel,replacement,types);
+              return previous;
+          }
+          static void install(void *context) {
+              (void)context;
+              Cls button=objc_getClass("AWEPlayInteractionCommentElement");
+              panelClass=objc_getClass("TTKCommentPanelViewController");
+              if(!button && !panelClass) return; /* No modifications to unrelated apps. */
+              oldHidden=(void(*)(Obj,Sel,BOOL))hook(button,"setHidden:",(Imp)hidden);
+              oldLayout=(void(*)(Obj,Sel))hook(button,"layoutSubviews",(Imp)layout);
+              oldMove=(void(*)(Obj,Sel))hook(button,"didMoveToWindow",(Imp)move);
+              oldPanelLoad=(void(*)(Obj,Sel))hook(panelClass,"viewDidLoad",(Imp)panelLoad);
+              oldPanelAppear=(void(*)(Obj,Sel,BOOL))hook(panelClass,"viewWillAppear:",(Imp)panelAppear);
+              if(panelClass) oldPresent=(void(*)(Obj,Sel,Obj,BOOL,Obj))hook(objc_getClass("UIViewController"),"presentViewController:animated:completion:",(Imp)present);
+              oldAction=(BOOL(*)(Obj,Sel,Sel,Obj,Obj,Obj))hook(objc_getClass("UIApplication"),"sendAction:to:from:forEvent:",(Imp)action);
+          }
+
+          __attribute__((constructor)) static void start(void) {
+              dispatch_async_f(dispatch_get_main_queue(), NULL, install);
+          }
+          NOCOMMENTS_SOURCE
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -dynamiclib NoComments.c -lobjc -framework UIKit -Wl,-install_name,@rpath/NoComments.dylib -o build/NoComments.dylib
+          xcrun vtool -show-build build/NoComments.dylib
+          file build/NoComments.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoComments-dylib
+          path: build/NoComments.dylib
+          if-no-files-found: error
