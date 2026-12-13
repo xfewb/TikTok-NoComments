@@ -1,4 +1,4 @@
-name: Build TikTok Clean v0.3
+name: Build TikTok Clean v0.3.1
 on:
   workflow_dispatch:
   push:
@@ -380,12 +380,11 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -c NoComments.c -o build/NoComments.o
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -O2 -Wall -Wextra -fobjc-arc -fblocks -c Clean.m -o build/Clean.o
-          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -dynamiclib build/NoComments.o build/Clean.o -lobjc -framework Foundation -framework UIKit -Wl,-install_name,@rpath/NoComments.dylib -o build/NoComments.dylib
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 -dynamiclib build/NoComments.o build/Clean.o -lobjc -framework Foundation -framework UIKit -framework CoreGraphics -Wl,-install_name,@rpath/NoComments.dylib -o build/NoComments.dylib
           xcrun vtool -show-build build/NoComments.dylib
           file build/NoComments.dylib
       - uses: actions/upload-artifact@v4
         with:
-          name: TikTok-Clean-v0.3-dylib
+          name: TikTok-Clean-v0.3.1-dylib
           path: build/NoComments.dylib
           if-no-files-found: error
-
